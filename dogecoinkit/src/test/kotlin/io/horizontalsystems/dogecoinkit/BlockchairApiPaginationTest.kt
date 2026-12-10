@@ -14,11 +14,12 @@ class BlockchairApiPaginationTest {
 
     @Test
     fun `restore paginates after ten thousand rows using unfiltered offset`() {
-        val offsets = mutableListOf<Int>()
+        val rawOffsets = mutableListOf<String>()
         val transport = object : BlockchairTransport {
             override fun get(resource: String): JsonValue {
-                val offset = resource.substringAfter("offset=").toInt()
-                offsets += offset
+                val rawOffset = resource.substringAfter("offset=").substringBefore('&')
+                rawOffsets += rawOffset
+                val offset = rawOffset.substringBefore(',').toInt()
                 return page(
                     address = "DAddress",
                     start = offset,
@@ -35,7 +36,7 @@ class BlockchairApiPaginationTest {
         val transactions = BlockchairApi("dogecoin", transport)
             .transactions(listOf("DAddress"), stopHeight = 10)
 
-        assertEquals(listOf(0, 10_000), offsets)
+        assertEquals(listOf("0,0", "10000,0"), rawOffsets)
         assertEquals(1, transactions.size)
         assertEquals(20, transactions.single().blockHeight)
     }

@@ -15,10 +15,14 @@ import io.horizontalsystems.bitcoincore.models.PublicKey
 import io.horizontalsystems.bitcoincore.storage.BlockHeader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import java.util.logging.Logger
 
 class BlockchairApiSyncer(
@@ -34,24 +38,89 @@ class BlockchairApiSyncer(
     private val logger = Logger.getLogger("BlockchairApiSyncer")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // A retry can arrive while a previous scan is still running (connection flaps,
+    // manual refresh); two interleaved scans write discovery state concurrently and
+    // finish in arbitrary order, so only one scan may run at a time.
+    private val syncLock = Any()
+    private var syncJob: Job? = null
+    private val drainingJobs = mutableListOf<Job>()
+
     override var listener: IApiSyncerListener? = null
 
     override val willSync: Boolean = true
 
     override fun sync() {
-        scope.launch {
-            try {
-                scan()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                handleError(e)
+        synchronized(syncLock) {
+            if (syncJob?.isActive == true) return
+            drainingJobs.removeAll { !it.isActive }
+            val priorJobs = drainingJobs.toList()
+            lateinit var launched: Job
+            launched = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    for (prior in priorJobs) {
+                        prior.join()
+                    }
+                    ensureActive()
+                    runInterruptible {
+                        scan(launched)
+                    }
+                    val stillOwned = synchronized(syncLock) {
+                        if (syncJob === launched) {
+                            apiSyncStateManager.restored = true
+                            syncJob = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (stillOwned) {
+                        listener?.onSyncSuccess()
+                    }
+                } catch (e: CancellationException) {
+                    clearSyncJob(launched)
+                    throw e
+                } catch (e: Throwable) {
+                    if (clearSyncJob(launched)) {
+                        handleError(e)
+                    }
+                }
             }
+            syncJob = launched
+            launched.start()
+        }
+    }
+
+    private fun isCurrentJob(job: Job): Boolean = synchronized(syncLock) {
+        syncJob === job
+    }
+
+    private fun clearSyncJob(job: Job): Boolean = synchronized(syncLock) {
+        if (syncJob === job) {
+            syncJob = null
+            true
+        } else {
+            false
+        }
+    }
+
+    private fun checkActive(job: Job) {
+        if (Thread.currentThread().isInterrupted || !isCurrentJob(job)) {
+            throw CancellationException("BlockchairApiSyncer terminated")
         }
     }
 
     override fun terminate() {
-        scope.coroutineContext.cancelChildren()
+        synchronized(syncLock) {
+            drainingJobs.removeAll { !it.isActive }
+            syncJob?.let { current ->
+                if (current.isActive) {
+                    drainingJobs.add(current)
+                }
+                current.cancel()
+            }
+            syncJob = null
+            scope.coroutineContext.cancelChildren()
+        }
     }
 
     private fun handleError(error: Throwable) {
@@ -59,8 +128,10 @@ class BlockchairApiSyncer(
         listener?.onSyncFailed(error)
     }
 
-    private fun fetchLastBlock() {
+    private fun fetchLastBlock(job: Job) {
+        checkActive(job)
         val blockHeaderItem = lastBlockProvider.lastBlockHeader()
+        checkActive(job)
         val header = BlockHeader(
             version = 0,
             hash = blockHeaderItem.hash,
@@ -74,7 +145,8 @@ class BlockchairApiSyncer(
         blockchain.insertLastBlock(header, blockHeaderItem.height)
     }
 
-    private fun scan() {
+    private fun scan(job: Job) {
+        checkActive(job)
         val allKeys = storage.getPublicKeys()
         // A height-based cutoff is only valid for incremental re-scans of a wallet
         // whose initial restore has completed. During the initial restore the storage
@@ -86,18 +158,18 @@ class BlockchairApiSyncer(
         } else {
             null
         }
-        fetchRecursive(allKeys, allKeys, stopHeight)
-        fetchLastBlock()
-
-        apiSyncStateManager.restored = true
-        listener?.onSyncSuccess()
+        fetchRecursive(allKeys, allKeys, stopHeight, job)
+        fetchLastBlock(job)
+        checkActive(job)
     }
 
     private fun fetchRecursive(
         keys: List<PublicKey>,
         allKeys: List<PublicKey>,
-        stopHeight: Int?
+        stopHeight: Int?,
+        job: Job,
     ) {
+        checkActive(job)
         val publicKeyMap = mutableMapOf<String, PublicKey>()
         val addresses = mutableListOf<String>()
 
@@ -110,6 +182,7 @@ class BlockchairApiSyncer(
         }
 
         val transactionItems = transactionProvider.transactions(addresses, stopHeight)
+        checkActive(job)
         val blockHashes = mutableListOf<BlockHash>()
         val blockHashPublicKeys = mutableListOf<BlockHashPublicKey>()
 
@@ -135,12 +208,13 @@ class BlockchairApiSyncer(
         listener?.onTransactionsFound(transactionItems.size)
 
         publicKeyManager.fillGap()
+        checkActive(job)
 
         val _allKeys = storage.getPublicKeys()
         val newKeys = _allKeys.minus(allKeys.toSet())
 
         if (newKeys.isNotEmpty()) {
-            fetchRecursive(newKeys, _allKeys, stopHeight)
+            fetchRecursive(newKeys, _allKeys, stopHeight, job)
         }
     }
 }
